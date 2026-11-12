@@ -2,5 +2,9 @@
 name = "apple-magic-battery-windows"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+hidapi = "2.6.7"
