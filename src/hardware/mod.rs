@@ -33,6 +33,9 @@ pub struct InterfaceInfo {
 pub trait HidDeviceHandle {
     fn get_input_report(&self, buf: &mut [u8]) -> Result<usize, String>;
     fn get_feature_report(&self, buf: &mut [u8]) -> Result<usize, String>;
+    fn send_feature_report(&self, buf: &[u8]) -> Result<(), String>;
+    fn write_output_report(&self, buf: &[u8]) -> Result<usize, String>;
+    fn get_report_descriptor(&self, buf: &mut [u8]) -> Result<usize, String>;
     fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, String>;
 }
 
@@ -40,5 +43,11 @@ pub trait HidBackend {
     type Device: HidDeviceHandle;
     fn enumerate(&self) -> Result<Vec<InterfaceInfo>, String>;
     fn open_path(&self, path: &str) -> Result<Self::Device, String>;
+    fn probe_filtered_battery(&self, _vendor_id: u16, _product_id: u16) -> Option<u8> {
+        None
+    }
+    fn dump_pnp_diagnostics(&self) -> String {
+        String::new()
+    }
 }
 

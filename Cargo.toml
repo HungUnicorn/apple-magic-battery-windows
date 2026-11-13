@@ -8,3 +8,10 @@ license = "MIT"
 
 [target.'cfg(windows)'.dependencies]
 hidapi = "2.6.7"
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }

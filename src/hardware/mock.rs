@@ -14,9 +14,12 @@ pub struct MockDeviceConfig {
     pub bus_type: BusType,
     pub input_report_0x90: Option<Vec<u8>>,
     pub feature_report_0x47: Option<Vec<u8>>,
+    pub sent_feature_reports: Vec<Vec<u8>>,
+    pub send_feature_error: Option<String>,
     pub pushed_reports: Vec<Vec<u8>>,
     pub endless_timeouts: bool,
     pub open_error: Option<String>,
+    pub filtered_battery_override: Option<u8>,
 }
 
 impl Default for MockDeviceConfig {
@@ -31,9 +34,12 @@ impl Default for MockDeviceConfig {
             bus_type: BusType::Bluetooth,
             input_report_0x90: None,
             feature_report_0x47: None,
+            sent_feature_reports: Vec::new(),
+            send_feature_error: None,
             pushed_reports: Vec::new(),
             endless_timeouts: false,
             open_error: None,
+            filtered_battery_override: None,
         }
     }
 }
@@ -84,6 +90,28 @@ impl HidDeviceHandle for MockDevice {
         }
     }
 
+    fn send_feature_report(&self, buf: &[u8]) -> Result<(), String> {
+        let mut cfg = self.config.lock().map_err(|e| e.to_string())?;
+        if let Some(ref err) = cfg.send_feature_error {
+            return Err(err.clone());
+        }
+        cfg.sent_feature_reports.push(buf.to_vec());
+        Ok(())
+    }
+
+    fn write_output_report(&self, buf: &[u8]) -> Result<usize, String> {
+        let mut cfg = self.config.lock().map_err(|e| e.to_string())?;
+        if let Some(ref err) = cfg.send_feature_error {
+            return Err(err.clone());
+        }
+        cfg.sent_feature_reports.push(buf.to_vec());
+        Ok(buf.len())
+    }
+
+    fn get_report_descriptor(&self, _buf: &mut [u8]) -> Result<usize, String> {
+        Ok(0)
+    }
+
     fn read_timeout(&self, buf: &mut [u8], _timeout_ms: i32) -> Result<usize, String> {
         let mut cfg = self.config.lock().map_err(|e| e.to_string())?;
         if !cfg.pushed_reports.is_empty() {
@@ -99,6 +127,7 @@ impl HidDeviceHandle for MockDevice {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct MockBackend {
     devices: Vec<Arc<Mutex<MockDeviceConfig>>>,
 }
@@ -118,6 +147,17 @@ impl MockBackend {
 
     pub fn add_interface(&mut self, config: MockDeviceConfig) {
         self.devices.push(Arc::new(Mutex::new(config)));
+    }
+
+    pub fn get_sent_feature_reports_for_path(&self, path: &str) -> Vec<Vec<u8>> {
+        for dev_arc in &self.devices {
+            if let Ok(cfg) = dev_arc.lock()
+                && cfg.path == path
+            {
+                return cfg.sent_feature_reports.clone();
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -153,6 +193,19 @@ impl HidBackend for MockBackend {
             }
         }
         Err(format!("Mock device not found for path: {}", path))
+    }
+
+    fn probe_filtered_battery(&self, vendor_id: u16, product_id: u16) -> Option<u8> {
+        for dev_arc in &self.devices {
+            if let Ok(cfg) = dev_arc.lock()
+                && cfg.vendor_id == vendor_id
+                && cfg.product_id == product_id
+                && let Some(pct) = cfg.filtered_battery_override
+            {
+                return Some(pct);
+            }
+        }
+        None
     }
 }
 

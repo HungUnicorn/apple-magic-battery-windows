@@ -192,10 +192,34 @@ fn wait_for_pushed_battery_report<B: HidBackend>(
 }
 
 fn try_read_feature_battery<D: HidDeviceHandle>(dev: &D) -> Option<u8> {
-    let mut buf = [0u8; 64];
-    buf[0] = REPORT_ID_BATTERY_FEATURE_FALLBACK;
-    let bytes_read = dev.get_feature_report(&mut buf).ok()?;
-    parse_battery_strength(&buf[..bytes_read])
+    let mut buf2 = [0u8; 2];
+    buf2[0] = REPORT_ID_BATTERY_FEATURE_FALLBACK;
+    if let Ok(bytes_read) = dev.get_feature_report(&mut buf2)
+        && let Some(pct) = parse_battery_strength(&buf2[..bytes_read])
+    {
+        return Some(pct);
+    }
+
+    let mut buf3 = [0u8; 3];
+    buf3[0] = REPORT_ID_BATTERY_FEATURE_FALLBACK;
+    if let Ok(bytes_read) = dev.get_feature_report(&mut buf3)
+        && let Some(pct) = parse_battery_strength(&buf3[..bytes_read])
+    {
+        return Some(pct);
+    }
+
+    let mut buf65 = [0u8; 65];
+    buf65[0] = REPORT_ID_BATTERY_FEATURE_FALLBACK;
+    if let Ok(bytes_read) = dev.get_feature_report(&mut buf65)
+        && let Some(pct) = parse_battery_strength(&buf65[..bytes_read])
+    {
+        return Some(pct);
+    }
+
+    let mut buf64 = [0u8; 64];
+    buf64[0] = REPORT_ID_BATTERY_FEATURE_FALLBACK;
+    let bytes_read = dev.get_feature_report(&mut buf64).ok()?;
+    parse_battery_strength(&buf64[..bytes_read])
 }
 
 fn read_fallback_feature_report<B: HidBackend>(
@@ -212,10 +236,23 @@ fn read_fallback_feature_report<B: HidBackend>(
     None
 }
 
+fn has_apple_battery_collection(device: &PhysicalDevice) -> bool {
+    device
+        .interfaces
+        .iter()
+        .any(is_apple_battery_collection)
+}
+
 pub fn read_device_battery<B: HidBackend>(
     backend: &B,
     device: &PhysicalDevice,
 ) -> Option<u8> {
+    if !has_apple_battery_collection(device) {
+        return pull_battery_input_report(backend, device)
+            .or_else(|| read_fallback_feature_report(backend, device))
+            .or_else(|| backend.probe_filtered_battery(device.vendor_id, device.product_id));
+    }
+
     pull_battery_input_report(backend, device)
         .or_else(|| wait_for_pushed_battery_report(backend, device, PUSH_REPORT_WAIT_LIMIT))
         .or_else(|| read_fallback_feature_report(backend, device))
@@ -247,7 +284,27 @@ fn format_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn dump_input_report<D: HidDeviceHandle>(dev: &D, report_id: u8) -> String {
-    let mut buf = [0u8; 64];
+    for size in [3usize, 6, 47, 64] {
+        let mut sized_buf = vec![0u8; size];
+        sized_buf[0] = report_id;
+        if let Ok(n) = dev.get_input_report(&mut sized_buf) {
+            let mut s = format!(
+                "  get_input_report(0x{:02X}, len={size}): [{}]\n",
+                report_id,
+                format_hex_bytes(&sized_buf[..n])
+            );
+            if n >= 2 && sized_buf[0] == report_id {
+                let flags = sized_buf[1];
+                s.push_str(&format!(
+                    "    status byte buf[1]: 0x{:02X} (bin: {:08b})\n",
+                    flags, flags
+                ));
+            }
+            return s;
+        }
+    }
+
+    let mut buf = [0u8; 256];
     buf[0] = report_id;
     match dev.get_input_report(&mut buf) {
         Ok(n) => {
@@ -270,7 +327,37 @@ fn dump_input_report<D: HidDeviceHandle>(dev: &D, report_id: u8) -> String {
 }
 
 fn dump_feature_report<D: HidDeviceHandle>(dev: &D, report_id: u8) -> String {
-    let mut buf = [0u8; 64];
+    let mut buf2 = [0u8; 2];
+    buf2[0] = report_id;
+    if let Ok(n) = dev.get_feature_report(&mut buf2) {
+        return format!(
+            "  get_feature_report(0x{:02X}, len=2): [{}]\n",
+            report_id,
+            format_hex_bytes(&buf2[..n])
+        );
+    }
+
+    let mut buf3 = [0u8; 3];
+    buf3[0] = report_id;
+    if let Ok(n) = dev.get_feature_report(&mut buf3) {
+        return format!(
+            "  get_feature_report(0x{:02X}, len=3): [{}]\n",
+            report_id,
+            format_hex_bytes(&buf3[..n])
+        );
+    }
+
+    let mut buf65 = [0u8; 65];
+    buf65[0] = report_id;
+    if let Ok(n) = dev.get_feature_report(&mut buf65) {
+        return format!(
+            "  get_feature_report(0x{:02X}, len=65): [{}]\n",
+            report_id,
+            format_hex_bytes(&buf65[..n])
+        );
+    }
+
+    let mut buf = [0u8; 256];
     buf[0] = report_id;
     match dev.get_feature_report(&mut buf) {
         Ok(n) => format!(
@@ -332,11 +419,58 @@ fn format_interface_metadata(index: usize, info: &InterfaceInfo) -> String {
     )
 }
 
+fn extract_report_ids_from_descriptor(descriptor: &[u8]) -> Vec<u8> {
+    let mut report_ids = Vec::new();
+    let mut index = 0;
+    while index + 1 < descriptor.len() {
+        if descriptor[index] == 0x85 {
+            let report_id = descriptor[index + 1];
+            if !report_ids.contains(&report_id) {
+                report_ids.push(report_id);
+            }
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    report_ids
+}
+
+fn dump_report_descriptor_and_extract_ids<D: HidDeviceHandle>(dev: &D) -> (String, Vec<u8>) {
+    let mut buf = [0u8; 4096];
+    match dev.get_report_descriptor(&mut buf) {
+        Ok(n) if n > 0 => {
+            let ids = extract_report_ids_from_descriptor(&buf[..n]);
+            let formatted = format!(
+                "  report_descriptor ({n} bytes): [{}]\n",
+                format_hex_bytes(&buf[..n])
+            );
+            (formatted, ids)
+        }
+        Ok(_) => ("  report_descriptor: empty\n".to_string(), Vec::new()),
+        Err(e) => (format!("  report_descriptor: Err({})\n", e), Vec::new()),
+    }
+}
+
 fn dump_opened_interface_reports<D: HidDeviceHandle>(dev: &D) -> String {
     let mut out = String::new();
+    let (descriptor_str, descriptor_ids) = dump_report_descriptor_and_extract_ids(dev);
+    out.push_str(&descriptor_str);
     out.push_str(&dump_input_report(dev, REPORT_ID_BATTERY_INPUT));
+    out.push_str(&dump_input_report(dev, 0x12));
     out.push_str(&dump_feature_report(dev, REPORT_ID_BATTERY_INPUT));
     out.push_str(&dump_feature_report(dev, REPORT_ID_BATTERY_FEATURE_FALLBACK));
+    out.push_str(&dump_feature_report(dev, 0x55));
+    out.push_str(&dump_feature_report(dev, 0xF1));
+    for report_id in descriptor_ids {
+        if !matches!(
+            report_id,
+            REPORT_ID_BATTERY_INPUT | 0x12 | REPORT_ID_BATTERY_FEATURE_FALLBACK | 0x55 | 0xF1
+        ) {
+            out.push_str(&dump_input_report(dev, report_id));
+            out.push_str(&dump_feature_report(dev, report_id));
+        }
+    }
     out.push_str(&dump_pushed_reports(dev));
     out
 }
@@ -362,6 +496,11 @@ pub fn dump_all_interfaces<B: HidBackend>(backend: &B) -> Result<String, String>
 
     if matched_count == 0 {
         out.push_str("\nNo matching Apple Bluetooth accessories found.\n");
+    }
+
+    let pnp_diagnostics = backend.dump_pnp_diagnostics();
+    if !pnp_diagnostics.is_empty() {
+        out.push_str(&pnp_diagnostics);
     }
 
     Ok(out)
@@ -480,5 +619,20 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(elapsed >= limit, "stopped too early: {elapsed:?}");
         assert!(elapsed < limit * 2, "deadline not shared: {elapsed:?}");
+    }
+
+    #[test]
+    fn test_read_device_battery_uses_filtered_battery_probe_when_col02_hidden() {
+        let mut mock = MockBackend::new();
+        mock.add_interface(MockDeviceConfig {
+            product_id: 0x0269,
+            usage_page: 0x0001,
+            usage: 0x0002,
+            path: MOUSE_COL01.to_string(),
+            filtered_battery_override: Some(68),
+            ..Default::default()
+        });
+        let dev = single_interface_device(&mock);
+        assert_eq!(read_device_battery(&mock, &dev), Some(68));
     }
 }

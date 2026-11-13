@@ -1,13 +1,18 @@
 //! apple-magic-battery-windows library crate root.
 
+pub mod daemon;
 pub mod device;
 pub mod hardware;
 pub mod parser;
+pub mod scroll;
 
 pub use hardware::{BusType, HidBackend, HidDeviceHandle, InterfaceInfo};
 
+use crate::daemon::{run_standalone_daemon, DaemonConfiguration};
+use crate::scroll::{MockScrollEmitter, ScrollConfiguration, ScrollEmitter};
 use device::{dump_all_interfaces, query_all_devices, PhysicalDeviceResult};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 fn disambiguate_device_names(results: &[PhysicalDeviceResult]) -> Vec<String> {
     let mut total_counts = HashMap::new();
@@ -44,29 +49,124 @@ fn is_json_requested(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--json" || arg == "-j")
 }
 
-fn is_recognized_argument(arg: &str) -> bool {
-    matches!(arg, "-h" | "--help" | "-d" | "--dump" | "-j" | "--json")
+fn is_daemon_requested(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--daemon")
 }
 
-fn validate_arguments(args: &[String]) -> Result<(), String> {
-    for arg in args {
-        if !is_recognized_argument(arg) {
-            return Err(format!(
-                "unrecognized argument '{arg}'\n\nFor more information, try '--help'."
-            ));
+fn is_natural_scroll_requested(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--natural-scroll")
+}
+
+fn is_verbose_requested(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "--verbose" || arg == "-v")
+}
+
+fn parse_scroll_speed_argument(args: &[String]) -> Result<f64, String> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--scroll-speed" {
+            let speed_str = args.get(index + 1).ok_or_else(|| {
+                "missing value for argument '--scroll-speed'\n\nFor more information, try '--help'."
+                    .to_string()
+            })?;
+            return speed_str.parse::<f64>().map_err(|_| {
+                format!("invalid float value for '--scroll-speed': '{speed_str}'")
+            });
+        }
+        if let Some(stripped) = arg.strip_prefix("--scroll-speed=") {
+            return stripped
+                .parse::<f64>()
+                .map_err(|_| format!("invalid float value for '--scroll-speed': '{stripped}'"));
+        }
+    }
+    Ok(1.0)
+}
+
+fn parse_scroll_step_argument(args: &[String]) -> Result<f64, String> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--scroll-step" {
+            let step_str = args.get(index + 1).ok_or_else(|| {
+                "missing value for argument '--scroll-step'\n\nFor more information, try '--help'."
+                    .to_string()
+            })?;
+            return step_str.parse::<f64>().map_err(|_| {
+                format!("invalid float value for '--scroll-step': '{step_str}'")
+            });
+        }
+        if let Some(stripped) = arg.strip_prefix("--scroll-step=") {
+            return stripped
+                .parse::<f64>()
+                .map_err(|_| format!("invalid float value for '--scroll-step': '{stripped}'"));
+        }
+    }
+    Ok(10.0)
+}
+
+fn validate_cli_arguments(args: &[String]) -> Result<(), String> {
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "-h" | "--help" | "-d" | "--dump" | "-j" | "--json" | "--daemon"
+            | "--natural-scroll" | "-v" | "--verbose" => {
+                index += 1;
+            }
+            "--scroll-speed" => {
+                let speed_str = args.get(index + 1).ok_or_else(|| {
+                    "missing value for argument '--scroll-speed'\n\nFor more information, try '--help'."
+                        .to_string()
+                })?;
+                speed_str.parse::<f64>().map_err(|_| {
+                    format!("invalid float value for '--scroll-speed': '{speed_str}'")
+                })?;
+                index += 2;
+            }
+            "--scroll-step" => {
+                let step_str = args.get(index + 1).ok_or_else(|| {
+                    "missing value for argument '--scroll-step'\n\nFor more information, try '--help'."
+                        .to_string()
+                })?;
+                step_str.parse::<f64>().map_err(|_| {
+                    format!("invalid float value for '--scroll-step': '{step_str}'")
+                })?;
+                index += 2;
+            }
+            s if s.starts_with("--scroll-speed=") => {
+                let speed_str = s.strip_prefix("--scroll-speed=").unwrap();
+                speed_str.parse::<f64>().map_err(|_| {
+                    format!("invalid float value for '--scroll-speed': '{speed_str}'")
+                })?;
+                index += 1;
+            }
+            s if s.starts_with("--scroll-step=") => {
+                let step_str = s.strip_prefix("--scroll-step=").unwrap();
+                step_str.parse::<f64>().map_err(|_| {
+                    format!("invalid float value for '--scroll-step': '{step_str}'")
+                })?;
+                index += 1;
+            }
+            _ => {
+                return Err(format!(
+                    "unrecognized argument '{arg}'\n\nFor more information, try '--help'."
+                ));
+            }
         }
     }
     Ok(())
 }
 
 fn help_message() -> &'static str {
-    "Apple Magic Accessories Battery Monitor for Windows 10\n\n\
+    "Apple Magic Accessories Battery Monitor and Touch Scrolling Daemon for Windows 10 (v0.2.0)\n\n\
 USAGE:\n    \
 apple-magic-battery-windows.exe [OPTIONS]\n\n\
 OPTIONS:\n    \
--h, --help    Print help information\n    \
--d, --dump    Print diagnostic HID communication dump\n    \
--j, --json    Output results in JSON format\n"
+-h, --help                 Print help information\n    \
+-d, --dump                 Print diagnostic HID communication dump\n    \
+-j, --json                 Output results in JSON format\n        \
+--daemon               Run background daemon for touch scrolling and battery monitoring\n        \
+--natural-scroll       Enable natural (macOS-style) scroll direction\n        \
+--scroll-speed <float> Scroll speed multiplier (default: 1.0)\n        \
+--scroll-step <float>  Touch distance per scroll notch (default: 10.0)\n    \
+-v, --verbose              Print verbose packet and event diagnostic logs\n"
 }
 
 fn format_battery_json_value(battery: Option<u8>) -> String {
@@ -106,16 +206,41 @@ fn format_standard_output(results: &[PhysicalDeviceResult], display_names: &[Str
     output
 }
 
-pub fn run_app<B: HidBackend>(backend: B, args: &[String]) -> Result<(String, i32), String> {
+pub fn run_app_with_emitter<B: HidBackend, S: ScrollEmitter>(
+    backend: B,
+    mut emitter: S,
+    args: &[String],
+    cancellation_token: &AtomicBool,
+) -> Result<(String, i32), String> {
     if is_help_requested(args) {
         return Ok((help_message().to_string(), 0));
     }
 
-    validate_arguments(args)?;
+    validate_cli_arguments(args)?;
 
     if is_dump_requested(args) {
         let dump_out = dump_all_interfaces(&backend)?;
         return Ok((dump_out, 0));
+    }
+
+    if is_daemon_requested(args) {
+        let sensitivity = parse_scroll_speed_argument(args)?;
+        let step_threshold = parse_scroll_step_argument(args)?;
+        let natural_scrolling = is_natural_scroll_requested(args);
+        let verbose = is_verbose_requested(args);
+
+        let daemon_config = DaemonConfiguration {
+            scroll: ScrollConfiguration {
+                natural_scrolling,
+                sensitivity,
+                step_threshold,
+            },
+            verbose,
+            ..Default::default()
+        };
+
+        run_standalone_daemon(&backend, &mut emitter, daemon_config, cancellation_token)?;
+        return Ok(("Daemon stopped.\n".to_string(), 0));
     }
 
     let results = query_all_devices(&backend)?;
@@ -134,4 +259,10 @@ pub fn run_app<B: HidBackend>(backend: B, args: &[String]) -> Result<(String, i3
     }
 
     Ok((format_standard_output(&results, &display_names), 0))
+}
+
+pub fn run_app<B: HidBackend>(backend: B, args: &[String]) -> Result<(String, i32), String> {
+    let cancellation_token = AtomicBool::new(false);
+    let mock_emitter = MockScrollEmitter::new();
+    run_app_with_emitter(backend, mock_emitter, args, &cancellation_token)
 }

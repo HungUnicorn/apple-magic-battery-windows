@@ -9,7 +9,15 @@ fn run_windows_cli() {
         }
     };
 
-    match apple_magic_battery_windows::run_app(backend, &args) {
+    let emitter = apple_magic_battery_windows::scroll::Win32ScrollEmitter::new();
+    let cancellation_token = std::sync::atomic::AtomicBool::new(false);
+
+    match apple_magic_battery_windows::run_app_with_emitter(
+        backend,
+        emitter,
+        &args,
+        &cancellation_token,
+    ) {
         Ok((output, exit_code)) => {
             print!("{output}");
             std::process::exit(exit_code);

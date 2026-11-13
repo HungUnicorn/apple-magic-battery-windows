@@ -218,5 +218,265 @@ mod e2e_tests {
         assert!(err.contains("unrecognized argument '--invalid-flag'"));
         assert!(err.contains("--help"));
     }
+
+    #[test]
+    fn test_e2e_help_displays_daemon_options() {
+        let mock = MockBackend::new();
+        let (output, exit_code) = run_app(mock, &["--help".to_string()]).unwrap();
+        assert_eq!(exit_code, 0);
+        assert!(output.contains("--daemon"));
+        assert!(output.contains("--natural-scroll"));
+        assert!(output.contains("--scroll-speed"));
+        assert!(output.contains("--scroll-step"));
+    }
+
+    #[test]
+    fn test_e2e_reject_missing_scroll_speed_value() {
+        let mock = MockBackend::new();
+        let res = run_app(mock, &["--scroll-speed".to_string()]);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("missing value for argument '--scroll-speed'"));
+    }
+
+    #[test]
+    fn test_e2e_reject_invalid_scroll_speed_value() {
+        let mock = MockBackend::new();
+        let res = run_app(mock, &["--scroll-speed".to_string(), "not-a-number".to_string()]);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("invalid float value for '--scroll-speed'"));
+    }
+
+    fn create_synthetic_touch_frame(y_displacement: i32) -> Vec<u8> {
+        let mut packet = vec![0u8; 14];
+        packet[0] = 0x12;
+        let mut tdata = [0u8; 8];
+        let inverted_y = (-y_displacement) as u32 & 0x0FFF;
+        tdata[1] = ((inverted_y & 0x0F) as u8) << 4;
+        tdata[2] = ((inverted_y >> 4) & 0xFF) as u8;
+        tdata[7] = 0x40;
+        packet.extend_from_slice(&tdata);
+        packet
+    }
+
+    #[test]
+    fn test_e2e_daemon_handshake_and_touch_scrolling() {
+        use apple_magic_battery_windows::run_app_with_emitter;
+        use apple_magic_battery_windows::scroll::MockScrollEmitter;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let mouse_path = r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0269&Col02#daemon_test".to_string();
+        let mut mock = MockBackend::new();
+        mock.add_interface(MockDeviceConfig {
+            name: "Magic Mouse 2",
+            vendor_id: 0x004C,
+            product_id: 0x0269,
+            usage_page: 0xFF00,
+            usage: 0x0014,
+            path: mouse_path.clone(),
+            input_report_0x90: Some(vec![0x90, 0x00, 68]),
+            pushed_reports: vec![
+                create_synthetic_touch_frame(0),
+                create_synthetic_touch_frame(25),
+            ],
+            endless_timeouts: true,
+            ..Default::default()
+        });
+
+        let cancellation_token = Arc::new(AtomicBool::new(false));
+        let emitter = MockScrollEmitter::new();
+
+        let args = vec!["--daemon".to_string()];
+
+        let mock_clone = mock.clone();
+        let cancel_signal = Arc::clone(&cancellation_token);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel_signal.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        let mut emitter_clone = emitter;
+        let (output, exit_code) = run_app_with_emitter(
+            mock,
+            &mut emitter_clone,
+            &args,
+            &cancellation_token,
+        )
+        .unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(output, "Daemon stopped.\n");
+        assert_eq!(
+            mock_clone.get_sent_feature_reports_for_path(&mouse_path),
+            vec![vec![0xF1, 0x02, 0x01]]
+        );
+        assert!(!emitter_clone.vertical_events.is_empty());
+    }
+
+    #[test]
+    fn test_e2e_daemon_natural_scrolling_inversion() {
+        use apple_magic_battery_windows::run_app_with_emitter;
+        use apple_magic_battery_windows::scroll::MockScrollEmitter;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let mouse_path = r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0269&Col02#natural_test".to_string();
+        let mut mock = MockBackend::new();
+        mock.add_interface(MockDeviceConfig {
+            name: "Magic Mouse 2",
+            vendor_id: 0x004C,
+            product_id: 0x0269,
+            usage_page: 0xFF00,
+            usage: 0x0014,
+            path: mouse_path.clone(),
+            input_report_0x90: Some(vec![0x90, 0x00, 68]),
+            pushed_reports: vec![
+                create_synthetic_touch_frame(0),
+                create_synthetic_touch_frame(25),
+            ],
+            endless_timeouts: true,
+            ..Default::default()
+        });
+
+        let cancellation_token = Arc::new(AtomicBool::new(false));
+        let emitter = MockScrollEmitter::new();
+
+        let args = vec![
+            "--daemon".to_string(),
+            "--natural-scroll".to_string(),
+            "--scroll-speed".to_string(),
+            "1.0".to_string(),
+            "--scroll-step".to_string(),
+            "10.0".to_string(),
+        ];
+
+        let cancel_signal = Arc::clone(&cancellation_token);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel_signal.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        let mut emitter_clone = emitter;
+        let (output, exit_code) = run_app_with_emitter(
+            mock,
+            &mut emitter_clone,
+            &args,
+            &cancellation_token,
+        )
+        .unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(output, "Daemon stopped.\n");
+        assert_eq!(emitter_clone.vertical_events, vec![-240]);
+    }
+
+    #[test]
+    fn test_e2e_daemon_targets_col01_when_col02_rejects_feature_report() {
+        use apple_magic_battery_windows::run_app_with_emitter;
+        use apple_magic_battery_windows::scroll::MockScrollEmitter;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let col01_path = r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0269&Col01#col01_test".to_string();
+        let col02_path = r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0269&Col02#col02_test".to_string();
+
+        let mut mock = MockBackend::new();
+        mock.add_interface(MockDeviceConfig {
+            name: "Magic Mouse 2",
+            vendor_id: 0x004C,
+            product_id: 0x0269,
+            usage_page: 0x0001,
+            usage: 0x0002,
+            path: col01_path.clone(),
+            send_feature_error: None,
+            ..Default::default()
+        });
+        mock.add_interface(MockDeviceConfig {
+            name: "Magic Mouse 2",
+            vendor_id: 0x004C,
+            product_id: 0x0269,
+            usage_page: 0xFF00,
+            usage: 0x0014,
+            path: col02_path.clone(),
+            send_feature_error: Some("HidD_SetFeature: ERROR_INVALID_FUNCTION".to_string()),
+            input_report_0x90: Some(vec![0x90, 0x00, 30]),
+            pushed_reports: vec![
+                create_synthetic_touch_frame(0),
+                create_synthetic_touch_frame(25),
+            ],
+            endless_timeouts: true,
+            ..Default::default()
+        });
+
+        let cancellation_token = Arc::new(AtomicBool::new(false));
+        let mut emitter = MockScrollEmitter::new();
+        let args = vec!["--daemon".to_string()];
+
+        let mock_clone = mock.clone();
+        let cancel_signal = Arc::clone(&cancellation_token);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel_signal.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        let (output, exit_code) =
+            run_app_with_emitter(mock, &mut emitter, &args, &cancellation_token).unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(output, "Daemon stopped.\n");
+        assert_eq!(
+            mock_clone.get_sent_feature_reports_for_path(&col01_path),
+            vec![vec![0xF1, 0x02, 0x01]]
+        );
+        assert!(mock_clone
+            .get_sent_feature_reports_for_path(&col02_path)
+            .is_empty());
+        assert_eq!(emitter.vertical_events, vec![240]);
+    }
+
+    #[test]
+    fn test_e2e_daemon_preserves_scroll_tracking_across_short_read_timeouts() {
+        use apple_magic_battery_windows::run_app_with_emitter;
+        use apple_magic_battery_windows::scroll::MockScrollEmitter;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let col02_path = r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0269&Col02#timeout_test".to_string();
+        let mut mock = MockBackend::new();
+        mock.add_interface(MockDeviceConfig {
+            name: "Magic Mouse 2",
+            vendor_id: 0x004C,
+            product_id: 0x0269,
+            usage_page: 0xFF00,
+            usage: 0x0014,
+            path: col02_path,
+            input_report_0x90: Some(vec![0x90, 0x00, 30]),
+            pushed_reports: vec![
+                create_synthetic_touch_frame(0),
+                vec![],
+                vec![],
+                create_synthetic_touch_frame(25),
+            ],
+            endless_timeouts: true,
+            ..Default::default()
+        });
+
+        let cancellation_token = Arc::new(AtomicBool::new(false));
+        let mut emitter = MockScrollEmitter::new();
+        let args = vec!["--daemon".to_string()];
+
+        let cancel_signal = Arc::clone(&cancellation_token);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cancel_signal.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+
+        let (output, exit_code) =
+            run_app_with_emitter(mock, &mut emitter, &args, &cancellation_token).unwrap();
+
+        assert_eq!(exit_code, 0);
+        assert_eq!(output, "Daemon stopped.\n");
+        assert_eq!(emitter.vertical_events, vec![240]);
+    }
 }
 
