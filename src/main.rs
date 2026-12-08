@@ -5,7 +5,7 @@ fn run_windows_cli() {
         Ok(backend) => backend,
         Err(e) => {
             eprintln!("Initialization error: {e}");
-            std::process::exit(1);
+            exit_after_pause_if_console_closes_on_exit(1);
         }
     };
 
@@ -20,13 +20,37 @@ fn run_windows_cli() {
     ) {
         Ok((output, exit_code)) => {
             print!("{output}");
-            std::process::exit(exit_code);
+            exit_after_pause_if_console_closes_on_exit(exit_code);
         }
         Err(e) => {
             eprintln!("Error: {e}");
-            std::process::exit(1);
+            exit_after_pause_if_console_closes_on_exit(1);
         }
     }
+}
+
+#[cfg(windows)]
+fn is_only_process_attached_to_console() -> bool {
+    let mut attached_process_ids = [0u32; 2];
+    let attached_process_count = unsafe {
+        windows_sys::Win32::System::Console::GetConsoleProcessList(
+            attached_process_ids.as_mut_ptr(),
+            attached_process_ids.len() as u32,
+        )
+    };
+    attached_process_count == 1
+}
+
+#[cfg(windows)]
+fn exit_after_pause_if_console_closes_on_exit(exit_code: i32) -> ! {
+    use std::io::Write;
+    if is_only_process_attached_to_console() {
+        print!("\nPress Enter to close this window...");
+        let _ = std::io::stdout().flush();
+        let mut ignored_line = String::new();
+        let _ = std::io::stdin().read_line(&mut ignored_line);
+    }
+    std::process::exit(exit_code);
 }
 
 #[cfg(not(windows))]

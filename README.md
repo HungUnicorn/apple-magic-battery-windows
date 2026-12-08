@@ -1,6 +1,6 @@
 # Apple Magic Battery Monitor for Windows (`apple-magic-battery-windows`)
 
-A lightweight, standalone CLI utility written in Rust to check the battery percentage of Apple Magic Keyboards and Apple Magic Mice connected to Windows 10/11 over **Bluetooth**.
+When your Magic Mouse or Keyboard stops working, you might not know whether it's broken or out of battery. `apple-magic-battery-windows` is a lightweight, standalone CLI utility written in Rust that checks the battery percentage of Apple Magic Keyboards and Apple Magic Mice connected to Windows 10/11 over Bluetooth.
 
 ---
 
@@ -16,6 +16,13 @@ Keep Apple's official Boot Camp driver installed so native touch scrolling works
 
 > [!NOTE]
 > When checking the Magic Mouse 2 battery with Apple's driver installed, run the tool as **Administrator**. The mouse cursor will briefly pause for ~2 seconds while the battery level is read, and then scrolling and movement resume automatically.
+
+### Why Not the Microsoft Store?
+Distributing this tool through the Microsoft Store is not possible because Microsoft Store apps run inside a restricted sandbox:
+- Store apps cannot request **Administrator** privileges or modify Windows device driver filters (`AppleWirelessMouse64.sys`) at runtime.
+- Store certification policies prohibit utilities that alter system-level PnP device or driver configurations.
+
+Because reading the Magic Mouse 2 battery alongside Apple's scrolling driver requires temporarily toggling that driver filter, the app must be distributed as a standalone `.exe`.
 
 ---
 
@@ -39,6 +46,27 @@ Keep Apple's official Boot Camp driver installed so native touch scrolling works
 | `0x029A` | Magic Keyboard with Touch ID (2021) | Bluetooth |
 | `0x029F` | Magic Keyboard with Touch ID and Numeric Keypad (2021) | Bluetooth |
 | `0x0269` | Magic Mouse 2 | Bluetooth |
+
+---
+
+## Download & Verify
+
+Download `apple-magic-battery-windows.exe` and `apple-magic-battery-windows.exe.sha256` from the [GitHub Releases](https://github.com/HungUnicorn/apple-magic-battery-windows/releases) page. Every release is built from this public repository by [GitHub Actions](.github/workflows/build.yml), not on a developer machine.
+
+Verify the checksum in PowerShell:
+```powershell
+(Get-FileHash .\apple-magic-battery-windows.exe -Algorithm SHA256).Hash
+Get-Content .\apple-magic-battery-windows.exe.sha256
+```
+Both values must match (case-insensitive).
+
+Verify that the binary was built by this repository's workflow (requires the [GitHub CLI](https://cli.github.com/)):
+```powershell
+gh attestation verify .\apple-magic-battery-windows.exe --repo HungUnicorn/apple-magic-battery-windows
+```
+
+> [!NOTE]
+> The `.exe` is not code-signed yet, so Windows SmartScreen may show **"Windows protected your PC"**. Click **More info → Run anyway**, or right-click the file → **Properties** → check **Unblock** → **OK**. The program requests Administrator rights (UAC prompt) because reading the Magic Mouse 2 battery changes a driver setting.
 
 ---
 
